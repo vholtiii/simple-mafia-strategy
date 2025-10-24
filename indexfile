@@ -1,0 +1,921 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>La Cosa Nostra - NYC</title>
+    <!-- 1. Load Tailwind CSS for UI styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- 2. Load p5.js for game logic and rendering -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.js"></script>
+    
+    <style>
+        /* 3. Custom styles for the game */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #1a1a1a; /* Dark background for Noir theme */
+            color: #f0f0f0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            overflow: hidden;
+            padding: 1rem;
+        }
+        main {
+            border: 2px solid #555;
+            border-radius: 8px;
+            box-shadow: 0 0 20px rgba(0, 0, 0, 0.7);
+            background-color: #2b2b2b; /* Dark canvas background */
+        }
+        canvas {
+            display: block;
+            border-radius: 6px;
+        }
+        .header {
+            width: 100%;
+            max-width: 900px; /* Match canvas width */
+            text-align: center;
+            margin-bottom: 1rem;
+        }
+        .header h1 {
+            font-size: 2.5rem;
+            font-weight: 300;
+            letter-spacing: 0.1em;
+            text-transform: uppercase;
+            color: #f0f0f0;
+            border-bottom: 1px solid #c00; /* Red accent */
+            padding-bottom: 0.5rem;
+            display: inline-block;
+        }
+    </style>
+</head>
+<body class="bg-gray-900 text-gray-100">
+
+    <div class="header">
+        <h1>La Cosa Nostra</h1>
+    </div>
+
+    <!-- 4. Main game canvas container -->
+    <main id="canvas-container"></main>
+
+    <!-- 5. The complete p5.js game script -->
+    <script>
+        // === p5.js Game Script ===
+        
+        // --- Core Game Constants ---
+        const CANVAS_W = 900;
+        const CANVAS_H = 700;
+        const HEX_SIZE = 25; // Size of one hex
+        const MAP_RADIUS = 10; // Creates a large hexagonal map
+
+        // --- Game State Machine (FSM) ---
+        // Implements FSM from Sec I.A
+        const GAME_STATE = {
+            PLAYER_TURN: 'PLAYER_TURN',
+            AI_TURN: 'AI_TURN',
+            GAME_OVER_WIN: 'GAME_OVER_WIN',
+            GAME_OVER_LOSE: 'GAME_OVER_LOSE'
+        };
+        let currentGameState = GAME_STATE.PLAYER_TURN;
+        let turnNumber = 1;
+
+        // --- Resources (Sec II.C, Table 1) ---
+        let playerCash = 500;
+        let playerInfluence = 10;
+        let playerHeat = 0; // Suspicion
+        const MAX_HEAT = 100; // RICO Loss Condition
+
+        // --- Game Objects ---
+        let grid; // The HexGrid manager class
+        let units = []; // All units (player and AI)
+        
+        // --- UI & Selection ---
+        let selectedHex = null;
+        let selectedUnit = null;
+        let messageLog = "Welcome, Boss. Take the city."; // For messages
+        let messageTimer = 5 * 60; // 5 seconds
+
+        // === Hex Grid Classes (Sec I.B) ===
+        // MOVED CLASSES UP TO FIX REFERENCE ERROR
+
+        /**
+         * HexGrid Class
+         * Manages the collection of Hex objects and grid-wide operations.
+         */
+        class HexGrid {
+            constructor(radius, hexSize) {
+                this.radius = radius;
+                this.hexSize = hexSize;
+                this.hexes = []; // 1D array of all hexes
+                this.hexMap = new Map(); // For fast lookup by "q,r,s" string
+                this.orientation = this.pointyTopOrientation();
+                
+                // Generate the grid
+                for (let q = -radius; q <= radius; q++) {
+                    let r1 = max(-radius, -q - radius);
+                    let r2 = min(radius, -q + radius);
+                    for (let r = r1; r <= r2; r++) {
+                        let s = -q - r;
+                        let hex = new Hex(q, r, s);
+                        this.hexes.push(hex);
+                        this.hexMap.set(`${q},${r},${s}`, hex);
+                    }
+                }
+            }
+
+            // Orientation matrix for Pointy-Top hexes
+            pointyTopOrientation() {
+                return {
+                    f: [sqrt(3), sqrt(3) / 2, 0, 3 / 2], // Forward matrix
+                    b: [sqrt(3) / 3, -1 / 3, 0, 2 / 3], // Inverse matrix
+                    startAngle: 0.5 // 30 degrees in radians
+                };
+            }
+            
+            // Convert Cube Coordinates to Screen (x, y)
+            // Implements logic from Sec I.B
+            cubeToPixel(hex) {
+                const M = this.orientation;
+                const x = (M.f[0] * hex.q + M.f[1] * hex.r) * this.hexSize;
+                const y = (M.f[2] * hex.q + M.f[3] * hex.r) * this.hexSize;
+                return { x: x + CANVAS_W / 2, y: y + CANVAS_H / 2 };
+            }
+
+            // Convert Screen (x, y) to Cube Coordinates
+            // Implements logic from Sec I.B
+            pixelToHex(x, y) {
+                const M = this.orientation;
+                const pt = { 
+                    x: (x - CANVAS_W / 2) / this.hexSize, 
+                    y: (y - CANVAS_H / 2) / this.hexSize 
+                };
+                const q = M.b[0] * pt.x + M.b[1] * pt.y;
+                const r = M.b[2] * pt.x + M.b[3] * pt.y;
+                const s = -q - r;
+                return this.hexRound(q, r, s);
+            }
+            
+            // Round fractional cube coords to the nearest hex
+            hexRound(q, r, s) {
+                let rq = round(q);
+                let rr = round(r);
+                let rs = round(s);
+
+                const q_diff = abs(rq - q);
+                const r_diff = abs(rr - r);
+                const s_diff = abs(rs - s);
+
+                if (q_diff > r_diff && q_diff > s_diff) {
+                    rq = -rr - rs;
+                } else if (r_diff > s_diff) {
+                    rr = -rq - rs;
+                } else {
+                    rs = -rq - rr;
+                }
+                
+                return this.getHex(rq, rr, rs);
+            }
+
+            // Get a hex from the map by cube coords
+            getHex(q, r, s) {
+                return this.hexMap.get(`${q},${r},${s}`);
+            }
+
+            // Get all 6 neighbors of a hex
+            getNeighbors(hex) {
+                const directions = [
+                    [1, 0, -1], [1, -1, 0], [0, -1, 1],
+                    [-1, 0, 1], [-1, 1, 0], [0, 1, -1]
+                ];
+                let neighbors = [];
+                for (let d of directions) {
+                    let neighbor = this.getHex(hex.q + d[0], hex.r + d[1], hex.s + d[2]);
+                    if (neighbor) {
+                        neighbors.push(neighbor);
+                    }
+                }
+                return neighbors;
+            }
+            
+            // Get all hexes within a certain range
+            getHexesInRange(centerHex, range) {
+                let results = [];
+                for (let q = -range; q <= range; q++) {
+                    for (let r = max(-range, -q - range); r <= min(range, -q + range); r++) {
+                        let s = -q - r;
+                        let hex = this.getHex(centerHex.q + q, centerHex.r + r, centerHex.s + s);
+                        if (hex) {
+                            results.push(hex);
+                        }
+                    }
+                }
+                return results;
+            }
+
+            // Draw the entire grid
+            draw() {
+                this.hexes.forEach(hex => {
+                    hex.draw(this);
+                });
+            }
+            
+            // Draw an outline for a single hex
+            drawHexOutline(hex, r, g, b, weight = 1, dashed = false) {
+                const center = this.cubeToPixel(hex);
+                stroke(r, g, b);
+                strokeWeight(weight);
+                noFill();
+                
+                if (dashed) {
+                    drawingContext.setLineDash([5, 5]);
+                }
+                
+                beginShape();
+                for (let i = 0; i < 6; i++) {
+                    const angle = TWO_PI / 6 * (i + this.orientation.startAngle);
+                    const x = center.x + this.hexSize * cos(angle);
+                    const y = center.y + this.hexSize * sin(angle);
+                    vertex(x, y);
+                }
+                endShape(CLOSE);
+                
+                drawingContext.setLineDash([]); // Reset line dash
+            }
+        }
+
+        /**
+         * Hex Class
+         * Stores data for a single hex tile.
+         */
+        class Hex {
+            constructor(q, r, s) {
+                this.q = q;
+                this.r = r;
+                this.s = s;
+                
+                // Game data
+                this.owner = 'NEUTRAL'; // PLAYER, AI, NEUTRAL
+                this.racket = 'NONE'; // NONE, HQ, NUMBERS, LOANSHARK
+                this.borough = 'NONE';
+                this.unit = null; // Stores ref to unit on this hex
+                this.racketLevel = 1; // All rackets start at level 1
+            }
+            
+            // Draw this hex
+            draw(grid) {
+                const center = grid.cubeToPixel(this);
+                
+                // Set color based on owner
+                switch(this.owner) {
+                    case 'PLAYER':
+                        fill(0, 50, 100); // Player Blue
+                        break;
+                    case 'AI':
+                        fill(100, 0, 20); // AI Red
+                        break;
+                    case 'NEUTRAL':
+                        fill(60, 60, 60); // Neutral Gray
+                        break;
+                }
+                
+                stroke(30, 30, 30); // Dark border
+                strokeWeight(1);
+                
+                // Draw the hexagon shape
+                beginShape();
+                for (let i = 0; i < 6; i++) {
+                    const angle = TWO_PI / 6 * (i + grid.orientation.startAngle);
+                    const x = center.x + grid.hexSize * cos(angle);
+                    const y = center.y + grid.hexSize * sin(angle);
+                    vertex(x, y);
+                }
+                endShape(CLOSE);
+                
+                // Draw Racket Icon (Sec II.C)
+                // These are drawn with p5 primitives, no external assets
+                noStroke();
+                let icon = '';
+                switch(this.racket) {
+                    case 'HQ': 
+                        fill(255, 215, 0); // Gold
+                        icon = '★'; 
+                        break;
+                    case 'NUMBERS': 
+                        fill(150, 255, 150);
+                        icon = '$'; 
+                        break;
+                    case 'LOANSHARK': 
+                        fill(200, 150, 255);
+                        icon = '%'; 
+                        break;
+                }
+                
+                if (icon) {
+                    fill(255);
+                    textSize(14);
+                    textAlign(CENTER, CENTER);
+                    text(icon, center.x, center.y);
+                }
+
+                // --- NEW: Draw Racket Level ---
+                if (this.racketLevel > 1) {
+                    fill(255, 215, 0); // Gold
+                    noStroke();
+                    textSize(10);
+                    textAlign(CENTER, CENTER);
+                    text(`L${this.racketLevel}`, center.x + 8, center.y + 8);
+                }
+            }
+        }
+        
+        // Cube distance function (Sec I.B)
+        function cubeDistance(a, b) {
+            return (abs(a.q - b.q) + abs(a.r - b.r) + abs(a.s - b.s)) / 2;
+        }
+        
+        /**
+         * Unit Class (Sec II.B)
+         * Represents a soldier or rival on the map.
+         */
+        class Unit {
+            constructor(type, faction, startHex) {
+                this.type = type; // 'Soldier', 'Rival'
+                this.faction = faction; // 'PLAYER', 'AI'
+                this.hex = startHex;
+                startHex.unit = this; // Link hex to this unit
+                
+                this.moveRange = 3;
+                this.hasMoved = false;
+            }
+            
+            draw() {
+                const center = grid.cubeToPixel(this.hex);
+                
+                if (this.faction === 'PLAYER') {
+                    fill(0, 150, 255); // Player Blue
+                } else {
+                    fill(255, 0, 0); // AI Red
+                }
+                
+                stroke(255);
+                strokeWeight(2);
+                
+                // Draw unit as a triangle (simple sprite)
+                const s = HEX_SIZE * 0.6;
+                beginShape();
+                vertex(center.x, center.y - s * 0.8);
+                vertex(center.x - s * 0.7, center.y + s * 0.5);
+                vertex(center.x + s * 0.7, center.y + s * 0.5);
+                endShape(CLOSE);
+                
+                // Draw 'M' if moved
+                if(this.hasMoved) {
+                    fill(255, 255, 0);
+                    noStroke();
+                    textSize(12);
+                    textAlign(CENTER, CENTER);
+                    text("M", center.x, center.y + 2);
+                }
+            }
+        }
+
+        // === p5.js Setup Function ===
+        function setup() {
+            let canvas = createCanvas(CANVAS_W, CANVAS_H);
+            canvas.parent('canvas-container');
+            
+            // --- Grid Initialization (Sec I.B) ---
+            grid = new HexGrid(MAP_RADIUS, HEX_SIZE);
+            
+            // --- Initial Unit & Faction Setup ---
+            // Player (Blue)
+            const playerStartHex = grid.getHex(0, 0, 0);
+            playerStartHex.owner = 'PLAYER';
+            playerStartHex.racket = 'HQ';
+            units.push(new Unit('Soldier', 'PLAYER', playerStartHex));
+
+            // AI (Red)
+            const aiStartHex = grid.getHex(MAP_RADIUS - 2, -(MAP_RADIUS - 2), 0);
+            if (aiStartHex) {
+                aiStartHex.owner = 'AI';
+                aiStartHex.racket = 'HQ';
+                units.push(new Unit('Rival', 'AI', aiStartHex));
+            }
+            
+            // AI (Red) 2
+            const aiStartHex2 = grid.getHex(-(MAP_RADIUS - 2), (MAP_RADIUS - 2), 0);
+             if (aiStartHex2) {
+                aiStartHex2.owner = 'AI';
+                aiStartHex2.racket = 'HQ';
+                units.push(new Unit('Rival', 'AI', aiStartHex2));
+            }
+
+            // --- Generate Map Features (Simplified Sec II.A) ---
+            grid.hexes.forEach(hex => {
+                // Randomly assign some hexes a racket type
+                if (random(1) < 0.3 && hex.racket === 'NONE') {
+                    hex.racket = random(['NUMBERS', 'LOANSHARK']);
+                }
+                // Designate simplified "Boroughs"
+                if (hex.q > 3) hex.borough = 'Brooklyn';
+                else if (hex.q < -3) hex.borough = 'Manhattan';
+                else if (hex.r > 3) hex.borough = 'Queens';
+                else if (hex.r < -3) hex.borough = 'Bronx';
+                else hex.borough = 'Staten Island';
+            });
+        }
+
+        // === p5.js Draw Loop (Game Loop) ===
+        function draw() {
+            background(43, 43, 43); // Dark background
+            
+            // 1. Draw all hexes in the grid
+            grid.draw();
+            
+            // 2. Draw movement range for selected unit
+            if (selectedUnit) {
+                drawMovementRange(selectedUnit);
+            }
+            
+            // 3. Draw all units
+            units.forEach(unit => unit.draw());
+            
+            // 4. Draw UI
+            drawUI();
+            
+            // 5. Draw Selected Hex Highlight
+            if (selectedHex) {
+                grid.drawHexOutline(selectedHex, 255, 255, 255, 3); // White highlight
+            }
+            
+            // 6. Draw Game Over Screens
+            if (currentGameState === GAME_STATE.GAME_OVER_WIN) {
+                drawGameOver("YOU CONTROL THE CITY");
+            } else if (currentGameState === GAME_STATE.GAME_OVER_LOSE) {
+                drawGameOver(messageLog); // Show the losing message
+            }
+            
+            // 7. Update message log timer
+            if (messageTimer > 0) {
+                messageTimer--;
+            }
+        }
+        
+        // === State Machine Logic ===
+        
+        function endPlayerTurn() {
+            if (currentGameState !== GAME_STATE.PLAYER_TURN) return;
+            
+            // 1. Calculate Player Income & Heat (Sec II.C)
+            let turnCash = 0;
+            let turnHeat = 0;
+            grid.hexes.forEach(hex => {
+                if (hex.owner === 'PLAYER') {
+                    switch (hex.racket) {
+                        case 'HQ': turnCash += 20; break;
+                        case 'NUMBERS': 
+                            turnCash += 10 * hex.racketLevel; 
+                            turnHeat += 1 * hex.racketLevel; 
+                            break;
+                        case 'LOANSHARK': 
+                            turnCash += 15 * hex.racketLevel; 
+                            turnHeat += 2 * hex.racketLevel; 
+                            break;
+                    }
+                }
+            });
+            
+            playerCash += turnCash;
+            playerHeat += turnHeat;
+            
+            // 2. Reset unit actions
+            units.forEach(u => u.hasMoved = false);
+            
+            // 3. Check for loss condition (RICO, Sec II.D)
+            if (playerHeat >= MAX_HEAT) {
+                messageLog = `RICO INDICTMENT! (Heat: ${playerHeat})`;
+                currentGameState = GAME_STATE.GAME_OVER_LOSE;
+                return;
+            }
+            
+            // 4. Switch to AI turn
+            setGameMessage(`Player Turn ${turnNumber} ended. (+$${turnCash}, +${turnHeat} Heat)`);
+            turnNumber++;
+            currentGameState = GAME_STATE.AI_TURN;
+            
+            // Use setTimeout to create a delay for the AI turn, making it feel more natural
+            setTimeout(runAITurn, 1000); 
+        }
+        
+        function runAITurn() {
+            if (currentGameState !== GAME_STATE.AI_TURN) return;
+
+            let aiUnits = units.filter(u => u.faction === 'AI');
+            let playerUnits = units.filter(u => u.faction === 'PLAYER');
+            let playerHexes = grid.hexes.filter(h => h.owner === 'PLAYER');
+
+            aiUnits.forEach(aiUnit => {
+                let targetHex = null;
+                
+                // 1. Find closest player unit or hex to attack
+                let closestTarget = null;
+                let minDist = Infinity;
+                
+                let allTargets = [...playerUnits.map(u => u.hex), ...playerHexes];
+                
+                allTargets.forEach(target => {
+                    if (!target) return; // Add check for safety
+                    let d = cubeDistance(aiUnit.hex, target);
+                    if (d < minDist) {
+                        minDist = d;
+                        closestTarget = target;
+                    }
+                });
+
+                // 2. Find a hex to move to that is closer to the target
+                if (closestTarget) {
+                    let bestMoveHex = null;
+                    let bestMoveDist = minDist;
+                    
+                    let neighbors = grid.getNeighbors(aiUnit.hex);
+                    neighbors.forEach(neighbor => {
+                        // Only move to non-AI hexes
+                        if (neighbor.owner !== 'AI') {
+                            let d = cubeDistance(neighbor, closestTarget);
+                            if (d < bestMoveDist) {
+                                bestMoveDist = d;
+                                bestMoveHex = neighbor;
+                            }
+                        }
+                    });
+                    
+                    // 3. If no closer hex, expand to a random neutral hex
+                    if (!bestMoveHex) {
+                        let neutralNeighbors = neighbors.filter(n => n.owner === 'NEUTRAL');
+                        if(neutralNeighbors.length > 0) {
+                            bestMoveHex = random(neutralNeighbors);
+                        }
+                    }
+
+                    // 4. Execute the move
+                    if (bestMoveHex) {
+                        // Simplified combat: kill player unit if on the hex
+                        let unitOnHex = getUnitAt(bestMoveHex);
+                        if(unitOnHex && unitOnHex.faction === 'PLAYER') {
+                            units = units.filter(u => u !== unitOnHex);
+                        }
+                        
+                        aiUnit.hex.unit = null; // Vacate old hex
+                        bestMoveHex.unit = aiUnit; // Occupy new hex
+                        aiUnit.hex = bestMoveHex;
+                        bestMoveHex.owner = 'AI'; // Take ownership
+                    }
+                }
+            });
+
+            // 5. Check win/loss conditions
+            checkGameEndConditions();
+            
+            // 6. End AI turn
+            if (currentGameState === GAME_STATE.AI_TURN) {
+                 currentGameState = GAME_STATE.PLAYER_TURN;
+            }
+        }
+        
+        function checkGameEndConditions() {
+            let playerUnitCount = units.filter(u => u.faction === 'PLAYER').length;
+            if (playerUnitCount === 0) {
+                messageLog = "All your crews are gone. It's over.";
+                currentGameState = GAME_STATE.GAME_OVER_LOSE;
+                return;
+            }
+            
+            let aiUnitCount = units.filter(u => u.faction === 'AI').length;
+            if (aiUnitCount === 0) {
+                messageLog = "You've wiped out the competition!";
+                currentGameState = GAME_STATE.GAME_OVER_WIN;
+                return;
+            }
+
+            let playerHexCount = grid.hexes.filter(h => h.owner === 'PLAYER').length;
+            let totalHexCount = grid.hexes.length;
+            if (playerHexCount / totalHexCount > 0.8) {
+                messageLog = "You control 80% of the city!";
+                currentGameState = GAME_STATE.GAME_OVER_WIN;
+                return;
+            }
+            
+             let aiHexCount = grid.hexes.filter(h => h.owner === 'AI').length;
+             if (aiHexCount / totalHexCount > 0.8) {
+                messageLog = "Rival families have taken the city.";
+                currentGameState = GAME_STATE.GAME_OVER_LOSE;
+                return;
+            }
+        }
+
+        // === p5.js Input Handling ===
+        function mousePressed() {
+            if (currentGameState !== GAME_STATE.PLAYER_TURN) return;
+
+            // 1. Check if "End Turn" button was clicked
+            if (mouseX > CANVAS_W - 160 && mouseX < CANVAS_W - 10 && mouseY > CANVAS_H - 60 && mouseY < CANVAS_H - 20) {
+                endPlayerTurn();
+                return;
+            }
+            
+            // 2. Check if "Buy Soldier" button was clicked
+            if (mouseX > CANVAS_W - 320 && mouseX < CANVAS_W - 170 && mouseY > CANVAS_H - 60 && mouseY < CANVAS_H - 20) {
+                buySoldier();
+                return;
+            }
+
+            // 3. Check if "Upgrade Racket" button was clicked
+            let unitOnSelectedHex = selectedHex ? getUnitAt(selectedHex) : null;
+            if (selectedHex && 
+                selectedHex.owner === 'PLAYER' && 
+                selectedHex.racket !== 'NONE' && 
+                selectedHex.racket !== 'HQ' &&
+                unitOnSelectedHex && 
+                unitOnSelectedHex.faction === 'PLAYER' &&
+                mouseX > CANVAS_W - 480 && mouseX < CANVAS_W - 330 && mouseY > CANVAS_H - 60 && mouseY < CANVAS_H - 20) // Button coords
+            {
+                upgradeRacket(selectedHex);
+                return; // Action taken, stop click processing
+            }
+
+
+            // --- Game World Click Logic ---
+            let clickedHex = grid.pixelToHex(mouseX, mouseY);
+            
+            if (clickedHex) {
+                let unitOnHex = getUnitAt(clickedHex);
+
+                // --- Unit Action Logic ---
+                if (selectedUnit) {
+                    // Clicked on a valid move hex
+                    let dist = cubeDistance(selectedUnit.hex, clickedHex);
+                    if (dist <= selectedUnit.moveRange && clickedHex.owner !== 'PLAYER') {
+                        
+                        // Simplified Combat: If enemy unit is on hex, kill it
+                        if (unitOnHex && unitOnHex.faction === 'AI') {
+                            units = units.filter(u => u !== unitOnHex);
+                            setGameMessage("You whacked a rival!");
+                        }
+                        
+                        // Move the unit
+                        selectedUnit.hex.unit = null; // Vacate old hex
+                        clickedHex.unit = selectedUnit;
+                        selectedUnit.hex = clickedHex;
+                        selectedUnit.hasMoved = true;
+                        
+                        // Take ownership
+                        clickedHex.owner = 'PLAYER';
+                        
+                        selectedUnit = null;
+                        selectedHex = null;
+                    }
+                    // Deselect unit
+                    else {
+                        selectedUnit = null;
+                        selectedHex = clickedHex;
+                    }
+                }
+                // --- Selection Logic ---
+                else {
+                    selectedHex = clickedHex;
+                    // If player unit is on the hex, select it
+                    if (unitOnHex && unitOnHex.faction === 'PLAYER' && !unitOnHex.hasMoved) {
+                        selectedUnit = unitOnHex;
+                    } else {
+                        selectedUnit = null;
+                    }
+                }
+            } else {
+                selectedHex = null;
+                selectedUnit = null;
+            }
+        }
+        
+        // === Helper Functions ===
+        
+        function buySoldier() {
+            const cost = 250;
+            if (playerCash < cost) {
+                setGameMessage(`Not enough cash! ($${cost})`);
+                return;
+            }
+            
+            // Find player HQ
+            let hqHex = grid.hexes.find(h => h.owner === 'PLAYER' && h.racket === 'HQ');
+            if (hqHex) {
+                if (hqHex.unit) {
+                    setGameMessage("HQ is already occupied!");
+                    return;
+                }
+                playerCash -= cost;
+                let newSoldier = new Unit('Soldier', 'PLAYER', hqHex);
+                units.push(newSoldier);
+                hqHex.unit = newSoldier;
+                setGameMessage("New Soldier hired.");
+            }
+        }
+        
+        function getUnitAt(hex) {
+            return units.find(unit => unit.hex === hex);
+        }
+        
+        function setGameMessage(msg) {
+            messageLog = msg;
+            messageTimer = 5 * 60; // 5 seconds at 60fps
+        }
+
+        // --- NEW: Action Function ---
+        function upgradeRacket(hex) {
+            const cost = 100;
+            const maxLevel = 3;
+
+            if (hex.racketLevel >= maxLevel) {
+                setGameMessage("Racket is already max level!");
+                return;
+            }
+
+            if (playerCash < cost) {
+                setGameMessage(`Not enough cash to upgrade! ($${cost})`);
+                return;
+            }
+            
+            playerCash -= cost;
+            hex.racketLevel++;
+            setGameMessage(`${hex.racket} racket upgraded to Level ${hex.racketLevel}!`);
+            selectedHex = null; // Deselect
+        }
+
+
+        // === UI Drawing Functions (Sec V.B) ===
+        
+        function drawUI() {
+            // --- Top Resource Bar (Tier 1 UI) ---
+            fill(26, 26, 26, 200);
+            noStroke();
+            rect(0, 0, CANVAS_W, 50);
+            
+            fill(240);
+            textSize(18);
+            textAlign(LEFT, CENTER);
+            
+            // Resources
+            text(`$ ${playerCash}`, 20, 25);
+            text(`I ${playerInfluence}`, 200, 25);
+            
+            // Heat Bar (RICO Meter)
+            fill(100);
+            rect(350, 15, 200, 20);
+            fill(200, 0, 0); // Red accent
+            let heatWidth = (playerHeat / MAX_HEAT) * 200;
+            rect(350, 15, heatWidth, 20);
+            fill(240);
+            text(`HEAT: ${playerHeat}/${MAX_HEAT}`, 570, 25);
+            
+            // Turn Info
+            fill(currentGameState === 'PLAYER_TURN' ? color(0, 150, 255) : color(200, 0, 0));
+            textAlign(RIGHT, CENTER);
+            text(`Turn ${turnNumber} - ${currentGameState}`, CANVAS_W - 20, 25);
+
+            // --- Bottom Info Panel (Tier 2 UI) ---
+            fill(26, 26, 26, 200);
+            noStroke();
+            rect(0, CANVAS_H - 80, CANVAS_W, 80);
+            
+            // Info Box
+            fill(240);
+            textSize(16);
+            textAlign(LEFT, TOP);
+            if (selectedUnit) {
+                text(`UNIT: ${selectedUnit.type} (Player)`, 20, CANVAS_H - 65);
+                text(`Moved: ${selectedUnit.hasMoved ? 'Yes' : 'No'}`, 20, CANVAS_H - 45);
+            } else if (selectedHex) {
+                text(`HEX: (${selectedHex.q}, ${selectedHex.r}, ${selectedHex.s})`, 20, CANVAS_H - 65);
+                text(`Borough: ${selectedHex.borough}`, 20, CANVAS_H - 45);
+                text(`Owner: ${selectedHex.owner} | Racket: ${selectedHex.racket} (L${selectedHex.racketLevel})`, 20, CANVAS_H - 25);
+
+                // --- NEW: Show Upgrade Button ---
+                let unitOnThisHex = getUnitAt(selectedHex);
+                if (selectedHex.owner === 'PLAYER' && 
+                    selectedHex.racket !== 'NONE' && 
+                    selectedHex.racket !== 'HQ' && 
+                    unitOnThisHex && 
+                    unitOnThisHex.faction === 'PLAYER') 
+                {
+                    let btnUpX = CANVAS_W - 480;
+                    let btnUpY = CANVAS_H - 60;
+                    let btnUpW = 150;
+                    let btnUpH = 40;
+                    
+                    // Check hover
+                    if (mouseX > btnUpX && mouseX < btnUpX + btnUpW && mouseY > btnUpY && mouseY < btnUpY + btnUpH) {
+                        fill(100, 200, 100); // Greenish hover
+                    } else {
+                        fill(80, 150, 80); // Greenish
+                    }
+                    stroke(200);
+                    strokeWeight(1);
+                    rect(btnUpX, btnUpY, btnUpW, btnUpH, 5); // Rounded rect
+                    
+                    if(selectedHex.racketLevel >= 3) {
+                         fill(100); // Gray out text if max level
+                    } else {
+                         fill(255);
+                    }
+                    
+                    noStroke();
+                    textAlign(CENTER, CENTER);
+                    textSize(14);
+                    let buttonText = selectedHex.racketLevel >= 3 ? "Max Level" : "Upgrade Racket ($100)";
+                    text(buttonText, btnUpX + btnUpW / 2, btnUpY + btnUpH / 2);
+                }
+
+            }
+
+            // --- Message Log ---
+            if (messageTimer > 0) {
+                fill(255, 220, 0); // Gold accent for messages
+                textAlign(CENTER, TOP);
+                text(messageLog, CANVAS_W / 2, CANVAS_H - 110);
+            }
+
+            // --- Buttons (Custom Drawn) ---
+            
+            // "Buy Soldier" Button
+            let btnSoldierX = CANVAS_W - 320;
+            let btnSoldierY = CANVAS_H - 60;
+            let btnSoldierW = 140;
+            let btnSoldierH = 40;
+            // Check hover
+            if (mouseX > btnSoldierX && mouseX < btnSoldierX + btnSoldierW && mouseY > btnSoldierY && mouseY < btnSoldierY + btnSoldierH) {
+                fill(180, 180, 180);
+            } else {
+                fill(150, 150, 150);
+            }
+            stroke(200);
+            strokeWeight(1);
+            rect(btnSoldierX, btnSoldierY, btnSoldierW, btnSoldierH, 5); // Rounded rect
+            fill(0);
+            noStroke();
+            textAlign(CENTER, CENTER);
+            textSize(16);
+            text("Buy Soldier ($250)", btnSoldierX + btnSoldierW / 2, btnSoldierY + btnSoldierH / 2);
+
+            // "End Turn" Button
+            let btnTurnX = CANVAS_W - 160;
+            let btnTurnY = CANVAS_H - 60;
+            let btnTurnW = 150;
+            let btnTurnH = 40;
+            // Check hover
+            if (mouseX > btnTurnX && mouseX < btnTurnX + btnTurnW && mouseY > btnTurnY && mouseY < btnTurnY + btnTurnH) {
+                fill(220, 50, 50); // Red accent hover
+            } else {
+                fill(200, 0, 0); // Red accent
+            }
+            stroke(255, 100, 100);
+            strokeWeight(1);
+            rect(btnTurnX, btnTurnY, btnTurnW, btnTurnH, 5); // Rounded rect
+            fill(255);
+            noStroke();
+            textAlign(CENTER, CENTER);
+            textSize(18);
+            text("END TURN", btnTurnX + btnTurnW / 2, btnTurnY + btnTurnH / 2);
+        }
+        
+        function drawMovementRange(unit) {
+            let moveHexes = grid.getHexesInRange(unit.hex, unit.moveRange);
+            moveHexes.forEach(hex => {
+                // Only show range on non-player hexes
+                if(hex.owner !== 'PLAYER') {
+                    grid.drawHexOutline(hex, 0, 150, 255, 2, true); // Blue, dashed
+                }
+            });
+        }
+        
+        function drawGameOver(msg) {
+            fill(0, 0, 0, 200); // Dark overlay
+            rect(0, 0, CANVAS_W, CANVAS_H);
+            
+            fill(255, 0, 0); // Red accent
+            textSize(64);
+            textAlign(CENTER, CENTER);
+            text("GAME OVER", CANVAS_W / 2, CANVAS_H / 2 - 40);
+            
+            fill(255);
+            textSize(24);
+            text(msg, CANVAS_W / 2, CANVAS_H / 2 + 30);
+        }
+        
+    </script>
+
+</body>
+</html>
+
+
+
